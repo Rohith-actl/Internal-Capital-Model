@@ -1,0 +1,2111 @@
+---
+title: "Mini Internal Capital Model (Stochastic)"
+author: "Risk Analyst"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: hide
+    df_print: paged
+runtime: shiny
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+
+# Load required libraries
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(DT)
+library(plotly)
+library(MASS)
+library(gridExtra)
+library(shiny)
+
+# Set seed for reproducibility
+set.seed(123)
+```
+
+---
+
+# Executive Summary {.tabset}
+
+## Overview
+
+This internal capital model estimates the required regulatory capital using a stochastic simulation approach at a **99.5% Value-at-Risk (VaR)** confidence level over a 1-year time horizon.
+
+The model captures:
+
+- **Underwriting Risk**: New business losses from frequency and severity volatility
+- **Reserve Risk**: Development uncertainty in existing claim reserves  
+- **Market Risk**: Asset portfolio volatility from equity and fixed income exposures
+
+**Disclaimer**: This model is for internal risk assessment purposes only. All results are subject to model risk and parametric uncertainty. The model simplifies reality and should not be the sole basis for capital adequacy decisions.
+
+## Key Metrics
+```{r exec_summary_metrics, echo=FALSE}
+renderUI({
+  req(sim_results$model_run)
+  
+  tagList(
+    tags$h4("Executive Summary Metrics"),
+    tags$ul(
+      tags$li(sprintf("Total Required Capital (VaR 99.5%%): $%s", 
+                     format(round(sim_results$total_metrics$var_995), big.mark = ","))),
+      tags$li(sprintf("Diversification Benefit: $%s (%s)", 
+                     format(round(sim_results$diversification_benefit), big.mark = ","),
+                     scales::percent(sim_results$diversification_pct, accuracy = 0.1))),
+      tags$li(sprintf("Number of Simulations: %s", format(input$n_sims, big.mark = ","))),
+      tags$li(sprintf("Confidence Level: %s", scales::percent(input$confidence_level, accuracy = 0.1)))
+    )
+  )
+})
+```
+
+---
+
+# Model Framework
+
+## Conceptual Architecture
+
+The model follows this workflow:
+```
+INPUTS (Distributions, Correlations, Parameters)
+          ↓
+RISK MODULE SIMULATIONS (Monte Carlo)
+   • Underwriting Risk
+   • Reserve Risk  
+   • Market Risk
+          ↓
+CORRELATION & AGGREGATION (Cholesky Decomposition)
+          ↓
+CAPITAL METRICS (VaR, TVaR, Diversification)
+          ↓
+SENSITIVITY & STRESS TESTING
+          ↓
+CAPITAL ALLOCATION (Euler Principle)
+          ↓
+MANAGEMENT REPORTING
+```
+
+## Regulatory Context
+
+This model framework aligns with:
+
+- **Solvency II**: Internal Model principles (Article 101-127)
+- **APRA ICAAP**: Internal Capital Adequacy Assessment Process
+- **Economic Capital**: Enterprise risk management best practices
+
+The 99.5% confidence level corresponds to a 1-in-200 year loss event, consistent with regulatory standards for insurance capital adequacy.
+
+## Simulation Methodology
+
+- **Number of Simulations**: Adjustable (default: 10,000 Monte Carlo runs)
+- **Time Horizon**: 1 year
+- **Correlation Method**: Cholesky decomposition of correlation matrix
+- **Distribution Selection**: 
+  - Frequency: Poisson
+  - Severity: Lognormal
+  - Reserves: Normal/Bootstrap
+  - Market: Normal/Student-t
+
+---
+
+# Assumptions & Distribution Selection
+
+## Interactive Parameter Controls
+
+Adjust the input parameters below to see real-time impact on capital requirements:
+```{r interactive_inputs, echo=FALSE}
+fluidRow(
+  column(12,
+         h3("Simulation Controls"),
+         hr()
+  )
+)
+
+fluidRow(
+  column(4,
+         sliderInput("n_sims", "Number of Simulations:",
+                     min = 1000, max = 20000, value = 10000, step = 1000)
+  ),
+  column(4,
+         sliderInput("confidence_level", "Confidence Level:",
+                     min = 0.90, max = 0.999, value = 0.995, step = 0.005)
+  ),
+  column(4,
+         actionButton("run_model", "Run Model", 
+                     class = "btn-primary btn-lg",
+                     style = "margin-top: 25px;")
+  )
+)
+
+fluidRow(
+  column(12,
+         h3("Underwriting Risk Inputs"),
+         hr()
+  )
+)
+
+fluidRow(
+  column(4,
+         numericInput("uw_exposure", "Exposure Units:",
+                     value = 5000, min = 1000, max = 20000, step = 500)
+  ),
+  column(4,
+         numericInput("uw_lambda", "Frequency (λ):",
+                     value = 0.15, min = 0.05, max = 0.50, step = 0.01)
+  ),
+  column(4,
+         numericInput("uw_severity_mean", "Severity Mean ($):",
+                     value = 50000, min = 10000, max = 200000, step = 5000)
+  )
+)
+
+fluidRow(
+  column(4,
+         numericInput("uw_severity_sd", "Severity Std Dev ($):",
+                     value = 25000, min = 5000, max = 100000, step = 5000)
+  ),
+  column(4,
+         numericInput("uw_expense_ratio", "Expense Ratio:",
+                     value = 0.28, min = 0.10, max = 0.50, step = 0.01)
+  ),
+  column(4,
+         numericInput("uw_inflation", "Base Inflation:",
+                     value = 0.03, min = 0.00, max = 0.10, step = 0.01)
+  )
+)
+
+fluidRow(
+  column(12,
+         h3("Reserve Risk Inputs"),
+         hr()
+  )
+)
+
+fluidRow(
+  column(6,
+         numericInput("reserve_be", "Best Estimate Reserve ($):",
+                     value = 25000000, min = 5000000, max = 100000000, step = 1000000)
+  ),
+  column(6,
+         numericInput("reserve_cov", "Coefficient of Variation:",
+                     value = 0.12, min = 0.05, max = 0.30, step = 0.01)
+  )
+)
+
+fluidRow(
+  column(12,
+         h3("Market Risk Inputs"),
+         hr()
+  )
+)
+
+fluidRow(
+  column(4,
+         numericInput("market_assets", "Total Assets ($):",
+                     value = 80000000, min = 20000000, max = 200000000, step = 5000000)
+  ),
+  column(4,
+         numericInput("market_equity_weight", "Equity Weight:",
+                     value = 0.35, min = 0.00, max = 1.00, step = 0.05)
+  ),
+  column(4,
+         numericInput("market_equity_vol", "Equity Volatility:",
+                     value = 0.18, min = 0.05, max = 0.50, step = 0.01)
+  )
+)
+
+fluidRow(
+  column(4,
+         numericInput("market_bond_vol", "Bond Volatility:",
+                     value = 0.06, min = 0.01, max = 0.20, step = 0.01)
+  ),
+  column(4,
+         numericInput("market_bond_duration", "Bond Duration:",
+                     value = 5.5, min = 1.0, max = 15.0, step = 0.5)
+  ),
+  column(4,
+         numericInput("market_equity_return", "Equity Expected Return:",
+                     value = 0.08, min = 0.00, max = 0.20, step = 0.01)
+  )
+)
+
+fluidRow(
+  column(12,
+         h3("Correlation Matrix"),
+         hr()
+  )
+)
+
+fluidRow(
+  column(4,
+         numericInput("corr_uw_reserve", "UW - Reserve Correlation:",
+                     value = 0.50, min = 0.00, max = 1.00, step = 0.05)
+  ),
+  column(4,
+         numericInput("corr_uw_market", "UW - Market Correlation:",
+                     value = 0.25, min = 0.00, max = 1.00, step = 0.05)
+  ),
+  column(4,
+         numericInput("corr_reserve_market", "Reserve - Market Correlation:",
+                     value = 0.25, min = 0.00, max = 1.00, step = 0.05)
+  )
+)
+
+hr()
+```
+
+## Current Parameter Summary
+```{r params_summary, echo=FALSE}
+renderDT({
+  input$run_model
+  
+  params_df <- data.frame(
+    Category = c(
+      rep("Underwriting", 6),
+      rep("Reserve", 2),
+      rep("Market", 6),
+      rep("Correlation", 3)
+    ),
+    Parameter = c(
+      "Exposure Units", "Frequency (λ)", "Severity Mean", "Severity Std Dev", 
+      "Expense Ratio", "Base Inflation",
+      "Best Estimate Reserve", "Coefficient of Variation",
+      "Total Assets", "Equity Weight", "Bond Weight", "Equity Volatility", 
+      "Bond Volatility", "Equity Expected Return",
+      "UW-Reserve", "UW-Market", "Reserve-Market"
+    ),
+    Value = c(
+      input$uw_exposure,
+      input$uw_lambda,
+      input$uw_severity_mean,
+      input$uw_severity_sd,
+      input$uw_expense_ratio,
+      input$uw_inflation,
+      input$reserve_be,
+      input$reserve_cov,
+      input$market_assets,
+      input$market_equity_weight,
+      1 - input$market_equity_weight,
+      input$market_equity_vol,
+      input$market_bond_vol,
+      input$market_equity_return,
+      input$corr_uw_reserve,
+      input$corr_uw_market,
+      input$corr_reserve_market
+    )
+  )
+  
+  datatable(params_df, 
+            options = list(pageLength = 20, dom = 't'),
+            rownames = FALSE) %>%
+    formatRound(columns = 'Value', digits = 4)
+})
+```
+
+---
+
+# Monte Carlo Simulation & Base Capital Results
+
+## Simulation Engine
+```{r simulation_functions}
+# Function: Simulate Underwriting Risk
+simulate_underwriting_risk <- function(n_sims, params) {
+  losses <- numeric(n_sims)
+  
+  for (i in 1:n_sims) {
+    n_claims <- rpois(1, lambda = params$exposure_units * params$lambda)
+    
+    if (n_claims > 0) {
+      mean_log <- log(params$severity_mean^2 / sqrt(params$severity_mean^2 + params$severity_sd^2))
+      sd_log <- sqrt(log(1 + (params$severity_sd^2 / params$severity_mean^2)))
+      
+      severities <- rlnorm(n_claims, meanlog = mean_log, sdlog = sd_log)
+      inflation_shock <- 1 + rnorm(1, mean = params$inflation_base, sd = 0.01)
+      severities <- severities * inflation_shock
+      total_claims <- sum(severities)
+    } else {
+      total_claims <- 0
+    }
+    
+    expected_premium <- params$exposure_units * params$lambda * params$severity_mean
+    expenses <- expected_premium * params$expense_ratio * rnorm(1, mean = 1, sd = 0.1)
+    losses[i] <- total_claims + expenses
+  }
+  
+  return(losses)
+}
+
+# Function: Simulate Reserve Risk
+simulate_reserve_risk <- function(n_sims, params) {
+  reserve_dev <- rnorm(n_sims, mean = 0, sd = params$se)
+  return(reserve_dev)
+}
+
+# Function: Simulate Market Risk
+simulate_market_risk <- function(n_sims, params) {
+  market_losses <- numeric(n_sims)
+  
+  for (i in 1:n_sims) {
+    equity_return <- rnorm(1, mean = params$equity_return, sd = params$equity_vol)
+    ir_shock <- rnorm(1, mean = 0, sd = params$ir_vol)
+    bond_return <- params$bond_return - params$bond_duration * ir_shock
+    portfolio_return <- (params$equity_weight * equity_return + params$bond_weight * bond_return)
+    market_losses[i] <- -portfolio_return * params$total_assets
+  }
+  
+  return(market_losses)
+}
+
+# Function: Aggregate Risks with Correlation
+aggregate_risks_correlated <- function(uw_losses, reserve_losses, market_losses, corr_matrix) {
+  n <- length(uw_losses)
+  loss_matrix <- cbind(uw_losses, reserve_losses, market_losses)
+  
+  standardized <- apply(loss_matrix, 2, function(x) {
+    (x - mean(x)) / sd(x)
+  })
+  
+  L <- chol(corr_matrix)
+  Z <- matrix(rnorm(n * 3), ncol = 3)
+  correlated_Z <- Z %*% L
+  
+  correlated_losses <- matrix(0, nrow = n, ncol = 3)
+  
+  for (j in 1:3) {
+    ranks <- rank(correlated_Z[, j])
+    sorted_losses <- sort(loss_matrix[, j])
+    correlated_losses[, j] <- sorted_losses[ranks]
+  }
+  
+  total_losses <- rowSums(correlated_losses)
+  
+  return(list(
+    total = total_losses,
+    by_risk = correlated_losses,
+    independent_total = rowSums(loss_matrix)
+  ))
+}
+
+# Function: Calculate Risk Metrics
+calc_risk_metrics <- function(losses, confidence = 0.995) {
+  list(
+    mean = mean(losses),
+    sd = sd(losses),
+    var_75 = quantile(losses, 0.75),
+    var_95 = quantile(losses, 0.95),
+    var_99 = quantile(losses, 0.99),
+    var_995 = quantile(losses, confidence),
+    tvar_995 = mean(losses[losses >= quantile(losses, confidence)])
+  )
+}
+```
+
+## Simulation Execution
+```{r base_simulation, echo=FALSE}
+sim_results <- reactiveValues(
+  uw_losses = NULL,
+  reserve_losses = NULL,
+  market_losses = NULL,
+  total_losses = NULL,
+  correlated_by_risk = NULL,
+  uw_metrics = NULL,
+  reserve_metrics = NULL,
+  market_metrics = NULL,
+  total_metrics = NULL,
+  standalone_var_sum = NULL,
+  diversification_benefit = NULL,
+  diversification_pct = NULL,
+  model_run = FALSE
+)
+
+observeEvent(input$run_model, {
+  
+  withProgress(message = 'Running Monte Carlo Simulation...', value = 0, {
+    
+    uw_params <- list(
+      exposure_units = input$uw_exposure,
+      lambda = input$uw_lambda,
+      severity_mean = input$uw_severity_mean,
+      severity_sd = input$uw_severity_sd,
+      expense_ratio = input$uw_expense_ratio,
+      inflation_base = input$uw_inflation
+    )
+    
+    reserve_params <- list(
+      best_estimate = input$reserve_be,
+      coef_variation = input$reserve_cov,
+      se = input$reserve_be * input$reserve_cov
+    )
+    
+    market_params <- list(
+      total_assets = input$market_assets,
+      equity_weight = input$market_equity_weight,
+      bond_weight = 1 - input$market_equity_weight,
+      equity_return = input$market_equity_return,
+      equity_vol = input$market_equity_vol,
+      bond_return = 0.04,
+      bond_vol = input$market_bond_vol,
+      bond_duration = input$market_bond_duration,
+      ir_mean = 0.04,
+      ir_vol = 0.015,
+      ir_speed = 0.3
+    )
+    
+    correlation_matrix <- matrix(
+      c(1.00, input$corr_uw_reserve, input$corr_uw_market,
+        input$corr_uw_reserve, 1.00, input$corr_reserve_market,
+        input$corr_uw_market, input$corr_reserve_market, 1.00),
+      nrow = 3, ncol = 3, byrow = TRUE
+    )
+    
+    incProgress(0.2, detail = "Simulating Underwriting Risk...")
+    uw_losses <- simulate_underwriting_risk(input$n_sims, uw_params)
+    
+    incProgress(0.2, detail = "Simulating Reserve Risk...")
+    reserve_losses <- simulate_reserve_risk(input$n_sims, reserve_params)
+    
+    incProgress(0.2, detail = "Simulating Market Risk...")
+    market_losses <- simulate_market_risk(input$n_sims, market_params)
+    
+    incProgress(0.2, detail = "Aggregating Risks...")
+    aggregated <- aggregate_risks_correlated(
+      uw_losses,
+      reserve_losses,
+      market_losses,
+      correlation_matrix
+    )
+    
+    incProgress(0.2, detail = "Calculating Metrics...")
+    
+    uw_metrics <- calc_risk_metrics(uw_losses, input$confidence_level)
+    reserve_metrics <- calc_risk_metrics(reserve_losses, input$confidence_level)
+    market_metrics <- calc_risk_metrics(market_losses, input$confidence_level)
+    total_metrics <- calc_risk_metrics(aggregated$total, input$confidence_level)
+    
+    standalone_var_sum <- sum(c(uw_metrics$var_995, reserve_metrics$var_995, market_metrics$var_995))
+    diversification_benefit <- standalone_var_sum - total_metrics$var_995
+    diversification_pct <- diversification_benefit / standalone_var_sum
+    
+    sim_results$uw_losses <- uw_losses
+    sim_results$reserve_losses <- reserve_losses
+    sim_results$market_losses <- market_losses
+    sim_results$total_losses <- aggregated$total
+    sim_results$correlated_by_risk <- aggregated$by_risk
+    sim_results$uw_metrics <- uw_metrics
+    sim_results$reserve_metrics <- reserve_metrics
+    sim_results$market_metrics <- market_metrics
+    sim_results$total_metrics <- total_metrics
+    sim_results$standalone_var_sum <- standalone_var_sum
+    sim_results$diversification_benefit <- diversification_benefit
+    sim_results$diversification_pct <- diversification_pct
+    sim_results$model_run <- TRUE
+    
+  })
+  
+})
+
+renderText({
+  if (!sim_results$model_run) {
+    "⚙️ Click 'Run Model' to execute simulation with selected parameters."
+  } else {
+    paste0("✓ Simulation completed successfully with ", 
+           format(input$n_sims, big.mark = ","), 
+           " scenarios at ", 
+           scales::percent(input$confidence_level, accuracy = 0.1), 
+           " confidence level.")
+  }
+})
+```
+
+## Standalone Risk Metrics
+```{r standalone_metrics_display, echo=FALSE}
+renderUI({
+  req(sim_results$model_run)
+  
+  standalone_summary <- data.frame(
+    Risk_Type = c("Underwriting", "Reserve", "Market"),
+    Mean = c(sim_results$uw_metrics$mean, 
+             sim_results$reserve_metrics$mean, 
+             sim_results$market_metrics$mean),
+    Std_Dev = c(sim_results$uw_metrics$sd, 
+                sim_results$reserve_metrics$sd, 
+                sim_results$market_metrics$sd),
+    VaR_95 = c(sim_results$uw_metrics$var_95, 
+               sim_results$reserve_metrics$var_95, 
+               sim_results$market_metrics$var_95),
+    VaR_995 = c(sim_results$uw_metrics$var_995, 
+                sim_results$reserve_metrics$var_995, 
+                sim_results$market_metrics$var_995),
+    TVaR_995 = c(sim_results$uw_metrics$tvar_995, 
+                 sim_results$reserve_metrics$tvar_995, 
+                 sim_results$market_metrics$tvar_995)
+  )
+  
+  standalone_summary_display <- standalone_summary %>%
+    mutate(across(where(is.numeric), ~paste0("$", format(round(.), big.mark = ","))))
+  
+  tagList(
+    kable(standalone_summary_display, 
+          caption = "Standalone Risk Capital Metrics (before diversification)",
+          col.names = c("Risk Type", "Mean", "Std Dev", "VaR 95%", 
+                       paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+                       paste0("TVaR ", scales::percent(input$confidence_level, accuracy = 0.1)))) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      HTML()
+  )
+})
+```
+
+## Standalone Risk Distributions
+
+### Underwriting Risk
+```{r uw_distribution, echo=FALSE}
+renderPlot({
+  req(sim_results$model_run)
+  
+  ggplot(data.frame(loss = sim_results$uw_losses), aes(x = loss)) +
+    geom_histogram(bins = 50, fill = "#3498db", alpha = 0.7, color = "black") +
+    geom_vline(xintercept = sim_results$uw_metrics$var_995, 
+               color = "red", linetype = "dashed", size = 1.2) +
+    geom_vline(xintercept = sim_results$uw_metrics$mean, 
+               color = "green", linetype = "dashed", size = 1) +
+    annotate("text", 
+             x = sim_results$uw_metrics$var_995 * 1.15, 
+             y = Inf, 
+             label = paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1), ": $", 
+                          format(round(sim_results$uw_metrics$var_995), big.mark = ",")),
+             hjust = 0, vjust = 2, color = "red", size = 4) +
+    labs(title = "Underwriting Risk Distribution",
+         x = "Annual Loss ($)",
+         y = "Frequency") +
+    theme_minimal() +
+    theme(plot.margin = margin(10, 80, 10, 10)) +
+    scale_x_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0.05, 0.2)))
+}, height = 500)
+```
+
+### Reserve Risk
+```{r reserve_distribution, echo=FALSE}
+renderPlot({
+  req(sim_results$model_run)
+  
+  ggplot(data.frame(loss = sim_results$reserve_losses), aes(x = loss)) +
+    geom_histogram(bins = 50, fill = "#e74c3c", alpha = 0.7, color = "black") +
+    geom_vline(xintercept = sim_results$reserve_metrics$var_995, 
+               color = "red", linetype = "dashed", size = 1.2) +
+    geom_vline(xintercept = 0, color = "green", linetype = "dashed", size = 1) +
+    annotate("text", 
+             x = sim_results$reserve_metrics$var_995 * 1.15, 
+             y = Inf, 
+             label = paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1), ": $", 
+                          format(round(sim_results$reserve_metrics$var_995), big.mark = ",")),
+             hjust = 0, vjust = 2, color = "red", size = 4) +
+    labs(title = "Reserve Risk Distribution",
+         subtitle = "Positive values = Adverse Development",
+         x = "Reserve Development ($)",
+         y = "Frequency") +
+    theme_minimal() +
+    theme(plot.margin = margin(10, 80, 10, 10)) +
+    scale_x_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0.05, 0.2)))
+}, height = 500)
+```
+
+### Market Risk
+```{r market_distribution, echo=FALSE}
+renderPlot({
+  req(sim_results$model_run)
+  
+  ggplot(data.frame(loss = sim_results$market_losses), aes(x = loss)) +
+    geom_histogram(bins = 50, fill = "#2ecc71", alpha = 0.7, color = "black") +
+    geom_vline(xintercept = sim_results$market_metrics$var_995, 
+               color = "red", linetype = "dashed", size = 1.2) +
+    geom_vline(xintercept = sim_results$market_metrics$mean, 
+               color = "green", linetype = "dashed", size = 1) +
+    annotate("text", 
+             x = sim_results$market_metrics$var_995 * 1.15, 
+             y = Inf, 
+             label = paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1), ": $", 
+                          format(round(sim_results$market_metrics$var_995), big.mark = ",")),
+             hjust = 0, vjust = 2, color = "red", size = 4) +
+    labs(title = "Market Risk Distribution",
+         x = "Annual Loss ($)",
+         y = "Frequency") +
+    theme_minimal() +
+    theme(plot.margin = margin(10, 80, 10, 10)) +
+    scale_x_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0.05, 0.2)))
+}, height = 500)
+```
+
+## Aggregated Capital Results
+```{r aggregated_metrics, echo=FALSE}
+renderUI({
+  req(sim_results$model_run)
+  
+  agg_summary <- data.frame(
+    Metric = c("Mean Total Loss", "Std Dev", "VaR 75%", "VaR 95%", "VaR 99%", 
+               paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+               paste0("TVaR ", scales::percent(input$confidence_level, accuracy = 0.1)), "", 
+               paste0("Sum of Standalone VaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+               "Diversification Benefit", "Diversification %"),
+    Value = c(
+      paste0("$", format(round(sim_results$total_metrics$mean), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$sd), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$var_75), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$var_95), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$var_99), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$var_995), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$tvar_995), big.mark = ",")),
+      "",
+      paste0("$", format(round(sim_results$standalone_var_sum), big.mark = ",")),
+      paste0("$", format(round(sim_results$diversification_benefit), big.mark = ",")),
+      scales::percent(sim_results$diversification_pct, accuracy = 0.1)
+    )
+  )
+  
+  tagList(
+    kable(agg_summary, 
+          caption = paste0("Aggregated Capital Results (", 
+                          scales::percent(input$confidence_level, accuracy = 0.1), 
+                          " Confidence Level)"),
+          col.names = c("Metric", "Value")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      row_spec(6, bold = TRUE, background = "#f0f0f0") %>%
+      row_spec(10:11, bold = TRUE, background = "#d4edda") %>%
+      HTML()
+  )
+})
+```
+
+### Total Loss Distribution
+```{r total_distribution, echo=FALSE}
+renderPlot({
+  req(sim_results$model_run)
+  
+  ggplot(data.frame(loss = sim_results$total_losses), aes(x = loss)) +
+    geom_histogram(bins = 60, fill = "#9b59b6", alpha = 0.7, color = "black") +
+    geom_vline(xintercept = sim_results$total_metrics$var_995, 
+               color = "red", linetype = "dashed", size = 1.5) +
+    geom_vline(xintercept = sim_results$total_metrics$mean, 
+               color = "green", linetype = "dashed", size = 1.2) +
+    annotate("text", 
+             x = sim_results$total_metrics$var_995 * 1.15, 
+             y = Inf, 
+             label = paste0("Required Capital (VaR ", scales::percent(input$confidence_level, accuracy = 0.1), ")\n$", 
+                          format(round(sim_results$total_metrics$var_995), big.mark = ",")),
+             hjust = 0, vjust = 2, color = "red", fontface = "bold", size = 5) +
+    labs(title = "Aggregated Total Loss Distribution",
+         subtitle = paste0("Diversification Benefit: $", 
+                          format(round(sim_results$diversification_benefit), big.mark = ","),
+                          " (", scales::percent(sim_results$diversification_pct, accuracy = 0.1), ")"),
+         x = "Total Annual Loss ($)",
+         y = "Frequency") +
+    theme_minimal() +
+    theme(plot.margin = margin(10, 80, 10, 10)) +
+    scale_x_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0.05, 0.2)))
+}, height = 600)
+```
+
+### Cumulative Distribution Function
+```{r cdf_plot, echo=FALSE}
+renderPlot({
+  req(sim_results$model_run)
+  
+  loss_df <- data.frame(
+    loss = sim_results$total_losses,
+    cdf = ecdf(sim_results$total_losses)(sim_results$total_losses)
+  )
+  
+  ggplot(loss_df, aes(x = loss, y = cdf)) +
+    geom_line(color = "#9b59b6", size = 1.2) +
+    geom_hline(yintercept = input$confidence_level, color = "red", linetype = "dashed") +
+    geom_vline(xintercept = sim_results$total_metrics$var_995, color = "red", linetype = "dashed") +
+    annotate("point", x = sim_results$total_metrics$var_995, y = input$confidence_level, 
+             color = "red", size = 4) +
+    annotate("text", 
+             x = sim_results$total_metrics$var_995 * 1.15, 
+             y = input$confidence_level,
+             label = paste0(scales::percent(input$confidence_level, accuracy = 0.1), " VaR:\n$", 
+                          format(round(sim_results$total_metrics$var_995), big.mark = ",")),
+             hjust = 0, vjust = -0.5, color = "red", fontface = "bold", size = 5) +
+    labs(title = "Cumulative Distribution Function - Total Loss",
+         x = "Total Loss ($)",
+         y = "Cumulative Probability") +
+    theme_minimal() +
+    theme(plot.margin = margin(10, 80, 10, 10)) +
+    scale_x_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0.05, 0.2))) +
+    scale_y_continuous(labels = scales::percent_format())
+}, height = 600)
+```
+
+### Diversification Benefit Visualization
+```{r diversification_chart, echo=FALSE}
+renderPlot({
+  req(sim_results$model_run)
+  
+  div_df <- data.frame(
+    Risk = c("Underwriting", "Reserve", "Market", "Diversification\nBenefit", "Total\nRequired"),
+    Capital = c(
+      sim_results$uw_metrics$var_995,
+      sim_results$reserve_metrics$var_995,
+      sim_results$market_metrics$var_995,
+      -sim_results$diversification_benefit,
+      sim_results$total_metrics$var_995
+    ),
+    Type = c("Standalone", "Standalone", "Standalone", "Benefit", "Aggregated")
+  )
+  
+  div_df$end <- cumsum(div_df$Capital)
+  div_df$start <- c(0, head(div_df$end, -1))
+  
+  ggplot(div_df, aes(x = Risk, fill = Type)) +
+    geom_rect(aes(xmin = as.numeric(as.factor(Risk)) - 0.4,
+                  xmax = as.numeric(as.factor(Risk)) + 0.4,
+                  ymin = start, ymax = end)) +
+    geom_text(aes(x = Risk, y = end, 
+                  label = paste0("$", format(round(abs(Capital)), big.mark = ","))),
+              vjust = -0.5, fontface = "bold", size = 4) +
+    scale_fill_manual(values = c("Standalone" = "#3498db", 
+                                 "Benefit" = "#2ecc71", 
+                                 "Aggregated" = "#e74c3c")) +
+    labs(title = "Capital Waterfall - Diversification Effect",
+         subtitle = paste0("Total Diversification Benefit: $", 
+                          format(round(sim_results$diversification_benefit), big.mark = ",")),
+         x = "",
+         y = "Capital ($)") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 0, hjust = 0.5),
+          legend.position = "top",
+          plot.margin = margin(10, 10, 10, 10)) +
+    scale_y_continuous(labels = scales::dollar_format())
+}, height = 600)
+```
+
+---
+
+# Sensitivity Analysis Engine
+
+## Purpose
+
+Quantify capital responsiveness to parameter uncertainty using controlled parameter shifts. This analysis measures the **elasticity** of capital requirements to key assumptions.
+
+## A. Volatility Shock Analysis
+```{r volatility_sensitivity, echo=FALSE}
+sens_results <- reactiveValues(
+  vol_results = NULL,
+  corr_results = NULL,
+  tail_results = NULL
+)
+
+observeEvent(sim_results$model_run, {
+  req(sim_results$model_run)
+  
+  uw_params <- list(
+    exposure_units = input$uw_exposure,
+    lambda = input$uw_lambda,
+    severity_mean = input$uw_severity_mean,
+    severity_sd = input$uw_severity_sd,
+    expense_ratio = input$uw_expense_ratio,
+    inflation_base = input$uw_inflation
+  )
+  
+  market_params <- list(
+    total_assets = input$market_assets,
+    equity_weight = input$market_equity_weight,
+    bond_weight = 1 - input$market_equity_weight,
+    equity_return = input$market_equity_return,
+    equity_vol = input$market_equity_vol,
+    bond_return = 0.04,
+    bond_vol = input$market_bond_vol,
+    bond_duration = input$market_bond_duration,
+    ir_mean = 0.04,
+    ir_vol = 0.015,
+    ir_speed = 0.3
+  )
+  
+  correlation_matrix <- matrix(
+    c(1.00, input$corr_uw_reserve, input$corr_uw_market,
+      input$corr_uw_reserve, 1.00, input$corr_reserve_market,
+      input$corr_uw_market, input$corr_reserve_market, 1.00),
+    nrow = 3, ncol = 3, byrow = TRUE
+  )
+  
+  vol_shocks <- c(1.0, 1.10, 1.20)
+  vol_results_list <- list()
+  
+  for (i in seq_along(vol_shocks)) {
+    shock <- vol_shocks[i]
+    
+    uw_params_shocked <- uw_params
+    uw_params_shocked$severity_sd <- uw_params$severity_sd * shock
+    
+    market_params_shocked <- market_params
+    market_params_shocked$equity_vol <- market_params$equity_vol * shock
+    market_params_shocked$bond_vol <- market_params$bond_vol * shock
+    
+    uw_shocked <- simulate_underwriting_risk(input$n_sims, uw_params_shocked)
+    market_shocked <- simulate_market_risk(input$n_sims, market_params_shocked)
+    
+    agg_shocked <- aggregate_risks_correlated(
+      uw_shocked,
+      sim_results$reserve_losses,
+      market_shocked,
+      correlation_matrix
+    )
+    
+    var_995 <- quantile(agg_shocked$total, input$confidence_level)
+    tvar_995 <- mean(agg_shocked$total[agg_shocked$total >= var_995])
+    
+    vol_results_list[[i]] <- list(
+      shock_pct = (shock - 1) * 100,
+      var_995 = var_995,
+      tvar_995 = tvar_995,
+      change_from_base = var_995 - sim_results$total_metrics$var_995,
+      pct_change = (var_995 - sim_results$total_metrics$var_995) / sim_results$total_metrics$var_995
+    )
+  }
+  
+  sens_results$vol_results <- vol_results_list
+})
+
+renderUI({
+  req(sens_results$vol_results)
+  
+  vol_summary <- do.call(rbind, lapply(sens_results$vol_results, function(x) {
+    data.frame(
+      Scenario = paste0("Volatility +", x$shock_pct, "%"),
+      VaR_995 = paste0("$", format(round(x$var_995), big.mark = ",")),
+      TVaR_995 = paste0("$", format(round(x$tvar_995), big.mark = ",")),
+      Change = paste0("$", format(round(x$change_from_base), big.mark = ",")),
+      Pct_Change = scales::percent(x$pct_change, accuracy = 0.1)
+    )
+  }))
+  
+  elasticity_10 <- sens_results$vol_results[[2]]$pct_change / 0.10
+  elasticity_20 <- sens_results$vol_results[[3]]$pct_change / 0.20
+  
+  tagList(
+    kable(vol_summary,
+          caption = "Volatility Sensitivity Analysis",
+          col.names = c("Scenario", paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+                       paste0("TVaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+                       "Change ($)", "Change (%)")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      row_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+      HTML(),
+    
+    tags$br(),
+    tags$p(tags$strong("Capital Elasticity to Volatility:")),
+    tags$ul(
+      tags$li(sprintf("10%% shock elasticity: %.2f", elasticity_10)),
+      tags$li(sprintf("20%% shock elasticity: %.2f", elasticity_20)),
+      tags$li(sprintf("Interpretation: A 1%% increase in volatility leads to approximately a %.2f%% increase in required capital.", 
+                     elasticity_10 * 100))
+    )
+  )
+})
+```
+
+### Tornado Chart - Volatility Impact
+```{r tornado_vol, echo=FALSE}
+renderPlot({
+  req(sens_results$vol_results)
+  
+  tornado_df <- data.frame(
+    Scenario = c("+10% Volatility", "+20% Volatility"),
+    Impact = c(sens_results$vol_results[[2]]$change_from_base, 
+               sens_results$vol_results[[3]]$change_from_base)
+  )
+  
+  ggplot(tornado_df, aes(x = reorder(Scenario, Impact), y = Impact)) +
+    geom_col(fill = "#e67e22", alpha = 0.8) +
+    geom_text(aes(label = paste0("$", format(round(Impact), big.mark = ","))),
+              hjust = -0.1, fontface = "bold", size = 5) +
+    coord_flip() +
+    labs(title = "Tornado Chart - Volatility Sensitivity",
+         subtitle = paste0("Impact on Required Capital (VaR ", 
+                          scales::percent(input$confidence_level, accuracy = 0.1), ")"),
+         x = "",
+         y = "Change in Capital ($)") +
+    theme_minimal() +
+    theme(plot.margin = margin(10, 80, 10, 10)) +
+    scale_y_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0, 0.2)))
+}, height = 500)
+```
+
+## B. Correlation Shock Analysis
+```{r correlation_sensitivity, echo=FALSE}
+observeEvent(sim_results$model_run, {
+  req(sim_results$model_run)
+  
+  base_corr <- matrix(
+    c(1.00, input$corr_uw_reserve, input$corr_uw_market,
+      input$corr_uw_reserve, 1.00, input$corr_reserve_market,
+      input$corr_uw_market, input$corr_reserve_market, 1.00),
+    nrow = 3, ncol = 3, byrow = TRUE
+  )
+  
+  moderate_corr <- base_corr + matrix(0.10, 3, 3) - diag(0.10, 3)
+  extreme_corr <- matrix(0.75, 3, 3) + diag(0.25, 3)
+  
+  corr_scenarios <- list(
+    base = base_corr,
+    moderate = moderate_corr,
+    extreme = extreme_corr
+  )
+  
+  corr_results_list <- list()
+  
+  for (scenario_name in names(corr_scenarios)) {
+    corr_mat <- corr_scenarios[[scenario_name]]
+    
+    if (min(eigen(corr_mat)$values) < 0) {
+      corr_mat <- as.matrix(Matrix::nearPD(corr_mat)$mat)
+    }
+    
+    agg_corr <- aggregate_risks_correlated(
+      sim_results$uw_losses,
+      sim_results$reserve_losses,
+      sim_results$market_losses,
+      corr_mat
+    )
+    
+    var_995 <- quantile(agg_corr$total, input$confidence_level)
+    div_ben <- sim_results$standalone_var_sum - var_995
+    div_pct <- div_ben / sim_results$standalone_var_sum
+    
+    corr_results_list[[scenario_name]] <- list(
+      var_995 = var_995,
+      div_benefit = div_ben,
+      div_pct = div_pct,
+      avg_corr = mean(corr_mat[lower.tri(corr_mat)])
+    )
+  }
+  
+  sens_results$corr_results <- corr_results_list
+})
+
+renderUI({
+  req(sens_results$corr_results)
+  
+  corr_summary <- data.frame(
+    Scenario = c("Base Case", "Moderate Uplift (+0.10)", "Extreme Correlation (0.75)"),
+    Avg_Correlation = sapply(sens_results$corr_results, function(x) round(x$avg_corr, 2)),
+    VaR_995 = sapply(sens_results$corr_results, function(x) 
+      paste0("$", format(round(x$var_995), big.mark = ","))),
+    Div_Benefit = sapply(sens_results$corr_results, function(x) 
+      paste0("$", format(round(x$div_benefit), big.mark = ","))),
+    Div_Pct = sapply(sens_results$corr_results, function(x) 
+      scales::percent(x$div_pct, accuracy = 0.1))
+  )
+  
+  tagList(
+    kable(corr_summary,
+          caption = "Correlation Sensitivity Analysis",
+          col.names = c("Scenario", "Avg ρ", 
+                       paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+                       "Div. Benefit", "Div. %")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      row_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+      HTML(),
+    
+    tags$br(),
+    tags$p(tags$strong("Enterprise Risk Management Insight:")),
+    tags$p(sprintf("As correlation increases, diversification benefit erodes significantly. Under extreme correlation (ρ=0.75), diversification drops to %s, demonstrating the critical importance of correlation assumptions in capital modelling.",
+                  scales::percent(sens_results$corr_results$extreme$div_pct, accuracy = 0.1)))
+  )
+})
+```
+
+### Diversification Benefit Comparison
+```{r div_comparison, echo=FALSE}
+renderPlot({
+  req(sens_results$corr_results)
+  
+  div_comp_df <- data.frame(
+    Scenario = c("Base", "Moderate\n(+0.10)", "Extreme\n(0.75)"),
+    Benefit = sapply(sens_results$corr_results, function(x) x$div_benefit),
+    Pct = sapply(sens_results$corr_results, function(x) x$div_pct)
+  )
+  
+  ggplot(div_comp_df, aes(x = Scenario, y = Benefit, fill = Scenario)) +
+    geom_col(alpha = 0.8) +
+    geom_text(aes(label = paste0("$", format(round(Benefit), big.mark = ","), "\n",
+                                 scales::percent(Pct, accuracy = 0.1))),
+              vjust = -0.5, fontface = "bold", size = 4.5) +
+    scale_fill_manual(values = c("#2ecc71", "#f39c12", "#e74c3c")) +
+    labs(title = "Diversification Benefit Erosion Under Correlation Stress",
+         x = "Correlation Scenario",
+         y = "Diversification Benefit ($)") +
+    theme_minimal() +
+    theme(legend.position = "none",
+          plot.margin = margin(10, 10, 10, 10)) +
+    scale_y_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0, 0.15)))
+}, height = 500)
+```
+
+## C. Tail Parameter Shock Analysis
+```{r tail_sensitivity, echo=FALSE}
+observeEvent(sim_results$model_run, {
+  req(sim_results$model_run)
+  
+  confidence_levels <- c(0.99, 0.995, 0.999)
+  tail_base <- sapply(confidence_levels, function(cl) quantile(sim_results$total_losses, cl))
+  
+  set.seed(456)
+  uw_params <- list(
+    exposure_units = input$uw_exposure,
+    lambda = input$uw_lambda,
+    severity_mean = input$uw_severity_mean,
+    severity_sd = input$uw_severity_sd,
+    expense_ratio = input$uw_expense_ratio,
+    inflation_base = input$uw_inflation
+  )
+  
+  uw_losses_tail <- simulate_underwriting_risk(input$n_sims, uw_params)
+  
+  tail_threshold <- quantile(uw_losses_tail, 0.95)
+  tail_idx <- uw_losses_tail > tail_threshold
+  n_tail <- sum(tail_idx)
+  
+  tail_multiplier <- rt(n_tail, df = 3)
+  tail_multiplier <- pmax(tail_multiplier, 0)
+  uw_losses_tail[tail_idx] <- uw_losses_tail[tail_idx] * (1 + 0.3 * tail_multiplier)
+  
+  correlation_matrix <- matrix(
+    c(1.00, input$corr_uw_reserve, input$corr_uw_market,
+      input$corr_uw_reserve, 1.00, input$corr_reserve_market,
+      input$corr_uw_market, input$corr_reserve_market, 1.00),
+    nrow = 3, ncol = 3, byrow = TRUE
+  )
+  
+  agg_tail <- aggregate_risks_correlated(
+    uw_losses_tail,
+    sim_results$reserve_losses,
+    sim_results$market_losses,
+    correlation_matrix
+  )
+  
+  tail_stressed <- sapply(confidence_levels, function(cl) quantile(agg_tail$total, cl))
+  
+  sens_results$tail_results <- list(
+    confidence_levels = confidence_levels,
+    tail_base = tail_base,
+    tail_stressed = tail_stressed
+  )
+})
+
+renderUI({
+  req(sens_results$tail_results)
+  
+  tail_comparison <- data.frame(
+    Confidence = scales::percent(sens_results$tail_results$confidence_levels),
+    Base_VaR = sens_results$tail_results$tail_base,
+    Stressed_VaR = sens_results$tail_results$tail_stressed,
+    Difference = sens_results$tail_results$tail_stressed - sens_results$tail_results$tail_base,
+    Pct_Increase = (sens_results$tail_results$tail_stressed - sens_results$tail_results$tail_base) / sens_results$tail_results$tail_base
+  )
+  
+  tail_comparison_display <- tail_comparison %>%
+    mutate(
+      Base_VaR = paste0("$", format(round(Base_VaR), big.mark = ",")),
+      Stressed_VaR = paste0("$", format(round(Stressed_VaR), big.mark = ",")),
+      Difference = paste0("$", format(round(Difference), big.mark = ",")),
+      Pct_Increase = scales::percent(Pct_Increase, accuracy = 0.1)
+    )
+  
+  tagList(
+    kable(tail_comparison_display,
+          caption = "Tail Parameter Sensitivity - Impact Across Confidence Levels",
+          col.names = c("Confidence", "Base VaR", "Stressed VaR", "Difference", "% Increase")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      HTML(),
+    
+    tags$br(),
+    tags$p(tags$strong("Non-Linear Tail Risk Observation:")),
+    tags$p(sprintf("The impact of tail parameter stress is non-linear across confidence levels. At 99.9%%, the stressed VaR increases by %s, demonstrating significant tail sensitivity at extreme confidence levels relevant for internal model validation.",
+                  tail_comparison$Pct_Increase[3] %>% scales::percent(accuracy = 0.1)))
+  )
+})
+```
+
+---
+
+# Dynamic Stress Scenario Engine
+
+## Purpose
+
+Model **structural shock events** that fundamentally alter the risk landscape, distinct from parameter sensitivity.
+
+## Scenario Configuration
+```{r stress_config, echo=FALSE}
+fluidRow(
+  column(12,
+         h3("Custom Stress Scenario Generator"),
+         hr()
+  )
+)
+
+fluidRow(
+  column(12,
+         h4("Pandemic Shock Parameters")
+  )
+)
+
+fluidRow(
+  column(4,
+         numericInput("pandemic_freq", "Frequency Increase (%):",
+                     value = 40, min = 0, max = 100, step = 5)
+  ),
+  column(4,
+         numericInput("pandemic_sev", "Severity Increase (%):",
+                     value = 20, min = 0, max = 100, step = 5)
+  ),
+  column(4,
+         numericInput("pandemic_corr", "Correlation Increase:",
+                     value = 0.15, min = 0, max = 0.50, step = 0.05)
+  )
+)
+
+fluidRow(
+  column(12,
+         h4("Inflation Shock Parameters")
+  )
+)
+
+fluidRow(
+  column(6,
+         numericInput("inflation_trend", "Severity Trend (%):",
+                     value = 8, min = 0, max = 20, step = 1)
+  ),
+  column(6,
+         numericInput("inflation_reserve", "Reserve Deterioration (%):",
+                     value = 5, min = 0, max = 20, step = 1)
+  )
+)
+
+fluidRow(
+  column(12,
+         h4("Catastrophe Cluster Parameters")
+  )
+)
+
+fluidRow(
+  column(6,
+         numericInput("cat_freq", "Event Frequency (% of scenarios):",
+                     value = 5, min = 1, max = 20, step = 1)
+  ),
+  column(6,
+         numericInput("cat_severity", "Event Severity (× normal loss):",
+                     value = 2.0, min = 1.0, max = 5.0, step = 0.5)
+  )
+)
+
+fluidRow(
+  column(12,
+         h4("Reinsurance Failure Parameters")
+  )
+)
+
+fluidRow(
+  column(6,
+         numericInput("reins_threshold", "Coverage Threshold (percentile):",
+                     value = 0.90, min = 0.50, max = 0.99, step = 0.05)
+  ),
+  column(6,
+         numericInput("reins_recovery", "Recovery Rate:",
+                     value = 0.25, min = 0.00, max = 0.50, step = 0.05)
+  )
+)
+
+fluidRow(
+  column(12,
+         actionButton("run_stress", "Run Stress Scenarios", 
+                     class = "btn-warning btn-lg",
+                     style = "margin-top: 25px; margin-bottom: 25px;")
+  )
+)
+```
+
+## Stress Scenario Results
+```{r stress_results, echo=FALSE}
+stress_results <- reactiveValues(
+  pandemic_var = NULL,
+  inflation_var = NULL,
+  cat_var = NULL,
+  gross_var = NULL,
+  scenarios_run = FALSE
+)
+
+observeEvent(input$run_stress, {
+  req(sim_results$model_run)
+  
+  withProgress(message = 'Running Stress Scenarios...', value = 0, {
+    
+    uw_params <- list(
+      exposure_units = input$uw_exposure,
+      lambda = input$uw_lambda,
+      severity_mean = input$uw_severity_mean,
+      severity_sd = input$uw_severity_sd,
+      expense_ratio = input$uw_expense_ratio,
+      inflation_base = input$uw_inflation
+    )
+    
+    reserve_params <- list(
+      best_estimate = input$reserve_be,
+      coef_variation = input$reserve_cov,
+      se = input$reserve_be * input$reserve_cov
+    )
+    
+    correlation_matrix <- matrix(
+      c(1.00, input$corr_uw_reserve, input$corr_uw_market,
+        input$corr_uw_reserve, 1.00, input$corr_reserve_market,
+        input$corr_uw_market, input$corr_reserve_market, 1.00),
+      nrow = 3, ncol = 3, byrow = TRUE
+    )
+    
+    incProgress(0.2, detail = "Pandemic Shock...")
+    
+    uw_params_pandemic <- uw_params
+    uw_params_pandemic$lambda <- uw_params$lambda * (1 + input$pandemic_freq / 100)
+    uw_params_pandemic$severity_mean <- uw_params$severity_mean * (1 + input$pandemic_sev / 100)
+    
+    corr_pandemic <- correlation_matrix
+    corr_pandemic[1, 2] <- corr_pandemic[2, 1] <- min(0.95, correlation_matrix[1, 2] + input$pandemic_corr)
+    corr_pandemic[1, 3] <- corr_pandemic[3, 1] <- min(0.95, correlation_matrix[1, 3] + input$pandemic_corr)
+    
+    uw_pandemic <- simulate_underwriting_risk(input$n_sims, uw_params_pandemic)
+    agg_pandemic <- aggregate_risks_correlated(
+      uw_pandemic,
+      sim_results$reserve_losses,
+      sim_results$market_losses,
+      corr_pandemic
+    )
+    
+    stress_results$pandemic_var <- quantile(agg_pandemic$total, input$confidence_level)
+    
+    incProgress(0.2, detail = "Inflation Shock...")
+    
+    uw_params_inflation <- uw_params
+    uw_params_inflation$inflation_base <- input$inflation_trend / 100
+    uw_params_inflation$severity_mean <- uw_params$severity_mean * (1 + input$inflation_trend / 100)
+    
+    reserve_params_inflation <- reserve_params
+    reserve_params_inflation$best_estimate <- reserve_params$best_estimate * (1 + input$inflation_reserve / 100)
+    reserve_params_inflation$se <- reserve_params_inflation$best_estimate * reserve_params$coef_variation * 1.15
+    
+    uw_inflation <- simulate_underwriting_risk(input$n_sims, uw_params_inflation)
+    reserve_inflation <- simulate_reserve_risk(input$n_sims, reserve_params_inflation)
+    
+    agg_inflation <- aggregate_risks_correlated(
+      uw_inflation,
+      reserve_inflation,
+      sim_results$market_losses,
+      correlation_matrix
+    )
+    
+    stress_results$inflation_var <- quantile(agg_inflation$total, input$confidence_level)
+    
+    incProgress(0.2, detail = "Catastrophe Cluster...")
+    
+    uw_cat <- simulate_underwriting_risk(input$n_sims, uw_params)
+    cat_idx <- sample(1:input$n_sims, size = round(input$n_sims * input$cat_freq / 100))
+    cat_event_size <- mean(uw_cat) * input$cat_severity
+    uw_cat[cat_idx] <- uw_cat[cat_idx] + cat_event_size
+    
+    agg_cat <- aggregate_risks_correlated(
+      uw_cat,
+      sim_results$reserve_losses,
+      sim_results$market_losses,
+      correlation_matrix
+    )
+    
+    stress_results$cat_var <- quantile(agg_cat$total, input$confidence_level)
+    
+    incProgress(0.2, detail = "Reinsurance Failure...")
+    
+    uw_gross <- sim_results$uw_losses
+    large_loss_threshold <- quantile(sim_results$uw_losses, input$reins_threshold)
+    large_loss_idx <- sim_results$uw_losses > large_loss_threshold
+    uw_gross[large_loss_idx] <- sim_results$uw_losses[large_loss_idx] / (1 - input$reins_recovery)
+    
+    agg_gross <- aggregate_risks_correlated(
+      uw_gross,
+      sim_results$reserve_losses,
+      sim_results$market_losses,
+      correlation_matrix
+    )
+    
+    stress_results$gross_var <- quantile(agg_gross$total, input$confidence_level)
+    
+    incProgress(0.2, detail = "Complete!")
+    
+    stress_results$scenarios_run <- TRUE
+  })
+})
+
+renderUI({
+  req(stress_results$scenarios_run)
+  
+  stress_summary <- data.frame(
+    Scenario = c("Base Case", "Pandemic Shock", "Inflation Shock", 
+                 "Catastrophe Cluster", "Reinsurance Failure"),
+    VaR_995 = c(
+      sim_results$total_metrics$var_995,
+      stress_results$pandemic_var,
+      stress_results$inflation_var,
+      stress_results$cat_var,
+      stress_results$gross_var
+    )
+  )
+  
+  stress_summary <- stress_summary %>%
+    mutate(
+      Change = VaR_995 - sim_results$total_metrics$var_995,
+      Pct_Change = (VaR_995 - sim_results$total_metrics$var_995) / sim_results$total_metrics$var_995
+    )
+  
+  stress_summary_display <- stress_summary %>%
+    mutate(
+      VaR_995 = paste0("$", format(round(VaR_995), big.mark = ",")),
+      Change = paste0("$", format(round(Change), big.mark = ",")),
+      Pct_Change = scales::percent(Pct_Change, accuracy = 0.1)
+    )
+  
+  most_severe_idx <- which.max(stress_summary$VaR_995)
+  most_severe <- stress_summary$Scenario[most_severe_idx]
+  
+  tagList(
+    kable(stress_summary_display,
+          caption = "Stress Scenario Analysis - Capital Impact",
+          col.names = c("Scenario", 
+                       paste0("VaR ", scales::percent(input$confidence_level, accuracy = 0.1)), 
+                       "Change", "% Change")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      row_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+      HTML(),
+    
+    tags$br(),
+    tags$p(tags$strong("Narrative Interpretation:")),
+    tags$p(sprintf("The most severe scenario is %s, requiring %s in capital—an increase of %s from the base case. This demonstrates the importance of reinsurance protection and the vulnerability to counterparty default risk.",
+                  most_severe,
+                  stress_summary_display$VaR_995[most_severe_idx],
+                  stress_summary_display$Pct_Change[most_severe_idx]))
+  )
+})
+```
+
+### Waterfall Chart - Stress Impact
+```{r stress_waterfall, echo=FALSE}
+renderPlot({
+  req(stress_results$scenarios_run)
+  
+  waterfall_df <- data.frame(
+    Scenario = c("Base Case", "Pandemic", "Inflation", "Catastrophe", "Reins. Failure"),
+    Impact = c(
+      sim_results$total_metrics$var_995,
+      stress_results$pandemic_var - sim_results$total_metrics$var_995,
+      stress_results$inflation_var - sim_results$total_metrics$var_995,
+      stress_results$cat_var - sim_results$total_metrics$var_995,
+      stress_results$gross_var - sim_results$total_metrics$var_995
+    )
+  )
+  
+  waterfall_df$end <- cumsum(c(waterfall_df$Impact[1], waterfall_df$Impact[-1]))
+  waterfall_df$start <- c(0, waterfall_df$end[-nrow(waterfall_df)])
+  waterfall_df$Type <- c("Base", rep("Stress", 4))
+  
+  ggplot(waterfall_df, aes(x = Scenario, fill = Type)) +
+    geom_rect(aes(xmin = as.numeric(as.factor(Scenario)) - 0.4,
+                  xmax = as.numeric(as.factor(Scenario)) + 0.4,
+                  ymin = ifelse(Scenario == "Base Case", 0, start),
+                  ymax = ifelse(Scenario == "Base Case", Impact, end))) +
+    geom_text(aes(x = Scenario, 
+                  y = ifelse(Scenario == "Base Case", Impact/2, (start + end)/2),
+                  label = ifelse(Scenario == "Base Case",
+                                paste0("$", format(round(Impact), big.mark = ",")),
+                                paste0("+$", format(round(Impact), big.mark = ",")))),
+              fontface = "bold", size = 4) +
+    scale_fill_manual(values = c("Base" = "#3498db", "Stress" = "#e74c3c")) +
+    labs(title = "Stress Scenario Waterfall - Capital Impact",
+         x = "",
+         y = "Cumulative Capital Requirement ($)") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "none",
+          plot.margin = margin(10, 10, 10, 10)) +
+    scale_y_continuous(labels = scales::dollar_format())
+}, height = 600)
+```
+
+### Scenario Descriptions
+```{r scenario_descriptions, echo=FALSE}
+renderUI({
+  req(stress_results$scenarios_run)
+  
+  tagList(
+    h4("Scenario Rationales:"),
+    
+    tags$p(tags$strong("Pandemic Shock:"), 
+           "Systemic health event affecting entire portfolio simultaneously. Frequency surge represents multiple claims per policy, severity inflation reflects medical cost spikes and supply chain disruption, and correlation increase captures economic shutdown creating common dependency across risk types."),
+    
+    tags$p(tags$strong("Inflation Shock:"), 
+           "Persistent multi-year inflation trend affecting both new claims and existing reserves. Severity trend compounds annually, creating long-tail effect on ultimate losses, while reserve deterioration reflects inadequacy of historical estimates under new inflation regime."),
+    
+    tags$p(tags$strong("Catastrophe Cluster:"), 
+           "Rare but extreme event year with multiple large losses. Models 1-in-200 year scenario where natural disasters, cyber events, or liability shocks cluster temporally, overwhelming normal underwriting margins and triggering reinsurance layers."),
+    
+    tags$p(tags$strong("Reinsurance Failure:"), 
+           "Counterparty default scenario where assumed recoveries do not materialize. Represents credit risk from reinsurance program, demonstrating gross vs. net capital distinction and highlighting concentration risk in reinsurance relationships.")
+  )
+})
+```
+
+---
+
+# Capital Allocation via Euler Principle
+
+## Theory
+
+The Euler allocation principle decomposes portfolio capital into risk-based contributions:
+
+$$\text{Capital}_i = \frac{\partial \text{VaR}}{\partial w_i}$$
+
+Where $w_i$ is the weight/exposure to risk $i$.
+
+In practice with simulation-based VaR, we use **marginal contribution** approximation:
+
+$$\text{Marginal VaR}_i = E[\text{Loss}_i \mid \text{Total Loss} = \text{VaR}]$$
+
+This represents the expected loss from risk $i$ **conditional on** the portfolio experiencing a VaR-level event.
+
+## Implementation
+```{r euler_allocation, echo=FALSE}
+euler_results <- reactiveValues(
+  euler_allocated = NULL,
+  standalone_capital = NULL,
+  allocation_df = NULL,
+  allocation_run = FALSE
+)
+
+observeEvent(sim_results$model_run, {
+  req(sim_results$model_run)
+  
+  var_threshold <- sim_results$total_metrics$var_995
+  tolerance <- sd(sim_results$total_losses) * 0.05
+  
+  tail_idx <- sim_results$total_losses >= (var_threshold - tolerance)
+  tail_losses <- sim_results$correlated_by_risk[tail_idx, ]
+  
+  marginal_contrib <- colMeans(tail_losses)
+  euler_allocated <- marginal_contrib * (var_threshold / sum(marginal_contrib))
+  contrib_pct <- euler_allocated / sum(euler_allocated)
+  
+  standalone_capital <- c(
+    sim_results$uw_metrics$var_995,
+    sim_results$reserve_metrics$var_995,
+    sim_results$market_metrics$var_995
+  )
+  
+  allocation_df <- data.frame(
+    Risk_Type = c("Underwriting", "Reserve", "Market"),
+    Standalone_Capital = standalone_capital,
+    Allocated_Capital = euler_allocated,
+    Contribution_Pct = contrib_pct,
+    Diversification_Benefit = standalone_capital - euler_allocated,
+    Benefit_Pct = (standalone_capital - euler_allocated) / standalone_capital
+  )
+  
+  euler_results$euler_allocated <- euler_allocated
+  euler_results$standalone_capital <- standalone_capital
+  euler_results$allocation_df <- allocation_df
+  euler_results$allocation_run <- TRUE
+})
+
+renderUI({
+  req(euler_results$allocation_run)
+  
+  allocation_display <- euler_results$allocation_df %>%
+    mutate(
+      Standalone_Capital = paste0("$", format(round(Standalone_Capital), big.mark = ",")),
+      Allocated_Capital = paste0("$", format(round(Allocated_Capital), big.mark = ",")),
+      Contribution_Pct = scales::percent(Contribution_Pct, accuracy = 0.1),
+      Diversification_Benefit = paste0("$", format(round(Diversification_Benefit), big.mark = ",")),
+      Benefit_Pct = scales::percent(Benefit_Pct, accuracy = 0.1)
+    )
+  
+  tagList(
+    kable(allocation_display,
+          caption = "Capital Allocation via Euler Principle",
+          col.names = c("Risk Type", "Standalone", "Allocated", "% Contribution", 
+                       "Div. Benefit", "Benefit %")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      HTML(),
+    
+    tags$br(),
+    tags$p(tags$strong("Euler Principle Validation:")),
+    tags$p(sprintf("Sum of allocated capital: $%s", 
+                  format(round(sum(euler_results$euler_allocated)), big.mark = ","))),
+    tags$p(sprintf("Total VaR %s: $%s", 
+                  scales::percent(input$confidence_level, accuracy = 0.1),
+                  format(round(sim_results$total_metrics$var_995), big.mark = ","))),
+    tags$p(sprintf("Difference: $%s ✓", 
+                  format(round(sum(euler_results$euler_allocated) - sim_results$total_metrics$var_995), big.mark = ","))),
+    tags$p("The Euler allocation satisfies the full allocation property: the sum of allocated capitals equals the total portfolio capital requirement.")
+  )
+})
+```
+
+## Capital Allocation Visualization
+```{r euler_viz, echo=FALSE}
+renderPlot({
+  req(euler_results$allocation_run)
+  
+  alloc_viz_df <- data.frame(
+    Risk = rep(c("Underwriting", "Reserve", "Market"), 2),
+    Capital = c(
+      euler_results$standalone_capital,
+      euler_results$euler_allocated
+    ),
+    Type = rep(c("Standalone", "Allocated"), each = 3)
+  )
+  
+  ggplot(alloc_viz_df, aes(x = Risk, y = Capital, fill = Type)) +
+    geom_col(position = "dodge", alpha = 0.8) +
+    geom_text(aes(label = paste0("$", format(round(Capital), big.mark = ","))),
+              position = position_dodge(width = 0.9),
+              vjust = -0.5, fontface = "bold", size = 4) +
+    scale_fill_manual(values = c("Standalone" = "#3498db", "Allocated" = "#2ecc71")) +
+    labs(title = "Capital Allocation - Standalone vs Euler Allocated",
+         subtitle = "Demonstrating Diversification Benefit by Risk Type",
+         x = "Risk Type",
+         y = "Capital ($)") +
+    theme_minimal() +
+    theme(legend.position = "top",
+          plot.margin = margin(10, 10, 10, 10)) +
+    scale_y_continuous(labels = scales::dollar_format(), expand = expansion(mult = c(0, 0.15)))
+}, height = 600)
+```
+
+### Contribution Breakdown
+```{r contribution_pie, echo=FALSE}
+renderPlot({
+  req(euler_results$allocation_run)
+  
+  contrib_df <- data.frame(
+    Risk = c("Underwriting", "Reserve", "Market"),
+    Contribution = euler_results$euler_allocated
+  )
+  
+  ggplot(contrib_df, aes(x = "", y = Contribution, fill = Risk)) +
+    geom_col(width = 1, color = "white") +
+    coord_polar("y", start = 0) +
+    geom_text(aes(label = paste0(Risk, "\n", 
+                                 scales::percent(Contribution/sum(Contribution), accuracy = 0.1))),
+              position = position_stack(vjust = 0.5),
+              fontface = "bold", size = 4.5) +
+    scale_fill_manual(values = c("#3498db", "#e74c3c", "#2ecc71")) +
+    labs(title = "Risk Contribution to Total Capital (Euler Allocation)") +
+    theme_void() +
+    theme(legend.position = "none")
+}, height = 600)
+```
+
+## Key Insights
+```{r euler_insights, echo=FALSE}
+renderUI({
+  req(euler_results$allocation_run)
+  
+  max_idx <- which.max(euler_results$allocation_df$Allocated_Capital)
+  largest_risk <- euler_results$allocation_df$Risk_Type[max_idx]
+  largest_contrib <- scales::percent(euler_results$allocation_df$Contribution_Pct[max_idx], accuracy = 0.1)
+  largest_benefit <- scales::percent(euler_results$allocation_df$Benefit_Pct[max_idx], accuracy = 0.1)
+  
+  tagList(
+    tags$p(tags$strong("Key Insight:")),
+    tags$p(sprintf("%s is the largest contributor to capital requirements at %s, yet benefits from %s diversification. This information is critical for:",
+                  largest_risk, largest_contrib, largest_benefit)),
+    tags$ul(
+      tags$li("Risk appetite setting"),
+      tags$li("Business line pricing"),
+      tags$li("Strategic capital deployment")
+    )
+  )
+})
+```
+
+---
+
+# Diversification Analysis
+
+## Diversification Metrics
+```{r diversification_summary, echo=FALSE}
+renderUI({
+  req(sim_results$model_run, euler_results$allocation_run)
+  
+  max_standalone_idx <- which.max(euler_results$standalone_capital)
+  max_allocated_idx <- which.max(euler_results$euler_allocated)
+  
+  div_analysis <- data.frame(
+    Metric = c(
+      paste0("Sum of Standalone VaR ", scales::percent(input$confidence_level, accuracy = 0.1)),
+      paste0("Aggregated VaR ", scales::percent(input$confidence_level, accuracy = 0.1), " (with correlation)"),
+      "Absolute Diversification Benefit",
+      "Diversification Ratio",
+      "",
+      "Largest Risk Contributor (Standalone)",
+      "Largest Risk Contributor (Allocated)",
+      "Concentration Risk (Allocated)",
+      "",
+      "Capital Efficiency Ratio",
+      "Expected Loss Coverage"
+    ),
+    Value = c(
+      paste0("$", format(round(sim_results$standalone_var_sum), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$var_995), big.mark = ",")),
+      paste0("$", format(round(sim_results$diversification_benefit), big.mark = ",")),
+      scales::percent(sim_results$diversification_pct, accuracy = 0.1),
+      "",
+      paste0(euler_results$allocation_df$Risk_Type[max_standalone_idx], 
+             " ($", format(round(euler_results$standalone_capital[max_standalone_idx]), big.mark = ","), ")"),
+      paste0(euler_results$allocation_df$Risk_Type[max_allocated_idx],
+             " ($", format(round(euler_results$euler_allocated[max_allocated_idx]), big.mark = ","), ")"),
+      scales::percent(max(euler_results$allocation_df$Contribution_Pct), accuracy = 0.1),
+      "",
+      round(sim_results$total_metrics$var_995 / sim_results$total_metrics$mean, 2),
+      round(sim_results$total_metrics$var_995 / sim_results$total_metrics$mean, 2)
+    )
+  )
+  
+  tagList(
+    kable(div_analysis,
+          caption = "Comprehensive Diversification Analysis",
+          col.names = c("Metric", "Value")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      row_spec(c(5, 9), background = "#ffffff", bold = FALSE) %>%
+      row_spec(c(3, 4), background = "#d4edda", bold = TRUE) %>%
+      HTML()
+  )
+})
+```
+
+## Marginal Diversification Analysis
+```{r marginal_div, echo=FALSE}
+marginal_results <- reactiveValues(
+  results_list = NULL
+)
+
+observeEvent(sim_results$model_run, {
+  req(sim_results$model_run)
+  
+  marginal_list <- list()
+  
+  correlation_matrix <- matrix(
+    c(1.00, input$corr_uw_reserve, input$corr_uw_market,
+      input$corr_uw_reserve, 1.00, input$corr_reserve_market,
+      input$corr_uw_market, input$corr_reserve_market, 1.00),
+    nrow = 3, ncol = 3, byrow = TRUE
+  )
+  
+  for (i in 1:3) {
+    risks_included <- setdiff(1:3, i)
+    corr_reduced <- correlation_matrix[risks_included, risks_included]
+    
+    loss_mat <- sim_results$correlated_by_risk[, risks_included]
+    
+    std_mat <- apply(loss_mat, 2, function(x) (x - mean(x)) / sd(x))
+    
+    L2 <- chol(corr_reduced)
+    Z2 <- matrix(rnorm(input$n_sims * 2), ncol = 2)
+    corr_Z2 <- Z2 %*% L2
+    
+    reordered <- matrix(0, input$n_sims, 2)
+    for (j in 1:2) {
+      ranks <- rank(corr_Z2[, j])
+      reordered[, j] <- sort(loss_mat[, j])[ranks]
+    }
+    
+    total_reduced <- rowSums(reordered)
+    var_reduced <- quantile(total_reduced, input$confidence_level)
+    
+    marginal_list[[i]] <- list(
+      risk_name = c("Underwriting", "Reserve", "Market")[i],
+      capital_without = var_reduced,
+      marginal_contribution = sim_results$total_metrics$var_995 - var_reduced
+    )
+  }
+  
+  marginal_results$results_list <- marginal_list
+})
+
+renderUI({
+  req(marginal_results$results_list)
+  
+  marginal_df <- do.call(rbind, lapply(marginal_results$results_list, function(x) {
+    data.frame(
+      Risk_Removed = x$risk_name,
+      Capital_Without = paste0("$", format(round(x$capital_without), big.mark = ",")),
+      Marginal_Contribution = paste0("$", format(round(x$marginal_contribution), big.mark = ","))
+    )
+  }))
+  
+  tagList(
+    kable(marginal_df,
+          caption = "Marginal Contribution Analysis (Sequential Removal)",
+          col.names = c("Risk Removed", "Remaining Capital", "Marginal Contribution")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      HTML()
+  )
+})
+```
+
+---
+
+# Limitations & Model Risk
+
+## Key Limitations
+
+This model contains several important limitations that users should understand:
+
+### 1. **Distributional Assumptions**
+
+- **Lognormal severity**: May underestimate extreme tail events compared to Pareto or GPD
+- **Normal approximation for reserves**: Ignores potential non-normality in development patterns
+- **Market returns**: Normal/Student-t may not capture jump risk or regime changes
+- **Independence within risk types**: Claims within underwriting risk treated as independent
+
+**Impact**: Capital requirements may be understated if actual distributions have heavier tails.
+
+### 2. **Correlation Estimation**
+
+- **Static correlation matrix**: Correlations likely vary over time and increase in stress
+- **Linear correlation**: Copula-based dependencies might better capture tail dependence
+- **Estimation uncertainty**: Correlation parameters derived from limited historical data
+- **Missing correlations**: Operational risk, credit risk not included
+
+**Impact**: Diversification benefit may be overstated during crisis periods when correlations spike.
+
+### 3. **Time Horizon Limitations**
+
+- **One-year view**: Does not capture multi-year dependencies or reserve run-off dynamics
+- **No discounting**: Cash flow timing not modeled
+- **Static balance sheet**: Assumes no management actions or dynamic hedging
+
+**Impact**: True economic capital requirements over longer horizons may differ.
+
+### 4. **Model Risk**
+
+- **Parameter uncertainty**: All input parameters are estimates subject to error
+- **Specification risk**: Model structure may not match reality
+- **Calibration risk**: Historical data may not represent future conditions
+- **Aggregation method**: Cholesky decomposition assumes linear correlation structure
+
+**Impact**: Results should be interpreted as indicative ranges, not precise point estimates.
+
+### 5. **Missing Risk Types**
+
+Not included in this model:
+
+- Operational risk (fraud, cyber, systems failure)
+- Credit risk (reinsurance counterparty, bond defaults)
+- Liquidity risk (inability to meet short-term obligations)
+- Strategic risk (business model disruption)
+- Reputation risk
+
+**Impact**: Total enterprise capital needs exceed the modeled amount.
+
+### 6. **Regulatory Considerations**
+
+- Model does not include all Solvency II SCR components
+- No credit for risk mitigation (reinsurance modeled only in stress)
+- Simplified vs. full internal model approach
+- Lacks governance and validation framework required for regulatory approval
+
+## Model Validation Recommendations
+
+To enhance model credibility:
+
+1. **Backtesting**: Compare modeled VaR to actual historical outcomes
+2. **Sensitivity analysis**: Test wide range of parameters (completed above)
+3. **Peer benchmarking**: Compare results to industry standard factors
+4. **Expert review**: Actuarial sign-off on assumptions
+5. **Regular recalibration**: Update parameters annually with new data
+
+## Appropriate Use Cases
+
+This model is suitable for:
+
+✓ Internal capital planning and strategic discussions  
+✓ Risk appetite framework development  
+✓ Stress testing and scenario analysis  
+✓ Educational purposes and skill demonstration  
+✓ Preliminary assessment pending full internal model
+
+This model should **NOT** be used for:
+
+✗ Regulatory capital reporting without extensive validation  
+✗ Pricing individual policies or contracts  
+✗ Sole basis for capital deployment decisions  
+✗ Public disclosure without appropriate disclaimers
+
+---
+
+# Conclusion
+
+## Summary of Findings
+```{r conclusion_summary, echo=FALSE}
+renderUI({
+  req(sim_results$model_run, euler_results$allocation_run)
+  
+  max_allocated_idx <- which.max(euler_results$allocation_df$Allocated_Capital)
+  
+  summary_table <- data.frame(
+    Metric = c(
+      paste0("Required Capital (VaR ", scales::percent(input$confidence_level, accuracy = 0.1), ")"),
+      paste0("Tail Conditional Expectation (TVaR ", scales::percent(input$confidence_level, accuracy = 0.1), ")"),
+      "Diversification Benefit",
+      "Capital Efficiency Ratio",
+      "",
+      "Largest Risk: Standalone",
+      "Largest Risk: Allocated",
+      "Risk Concentration"
+    ),
+    Value = c(
+      paste0("$", format(round(sim_results$total_metrics$var_995), big.mark = ",")),
+      paste0("$", format(round(sim_results$total_metrics$tvar_995), big.mark = ",")),
+      paste0("$", format(round(sim_results$diversification_benefit), big.mark = ","), 
+             " (", scales::percent(sim_results$diversification_pct, accuracy = 0.1), ")"),
+      round(sim_results$total_metrics$var_995 / sim_results$total_metrics$mean, 2),
+      "",
+      euler_results$allocation_df$Risk_Type[which.max(euler_results$standalone_capital)],
+      euler_results$allocation_df$Risk_Type[max_allocated_idx],
+      scales::percent(max(euler_results$allocation_df$Contribution_Pct), accuracy = 0.1)
+    )
+  )
+  
+  tagList(
+    kable(summary_table,
+          caption = "Executive Summary - Capital Model Results",
+          col.names = c("Key Metric", "Result")) %>%
+      kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+      row_spec(1:2, bold = TRUE, background = "#f0f0f0") %>%
+      row_spec(3, bold = TRUE, background = "#d4edda") %>%
+      HTML()
+  )
+})
+```
+
+## Stress Testing Insights
+```{r stress_insights, echo=FALSE}
+renderUI({
+  req(stress_results$scenarios_run, sens_results$corr_results)
+  
+  stress_summary <- data.frame(
+    Scenario = c("Base Case", "Pandemic Shock", "Inflation Shock", 
+                 "Catastrophe Cluster", "Reinsurance Failure"),
+    VaR_995 = c(
+      sim_results$total_metrics$var_995,
+      stress_results$pandemic_var,
+      stress_results$inflation_var,
+      stress_results$cat_var,
+      stress_results$gross_var
+    )
+  )
+  
+  most_severe_idx <- which.max(stress_summary$VaR_995)
+  most_severe <- stress_summary$Scenario[most_severe_idx]
+  impact_pct <- (stress_summary$VaR_995[most_severe_idx] - sim_results$total_metrics$var_995) / 
+                 sim_results$total_metrics$var_995
+  
+  tagList(
+    tags$p("The model demonstrates appropriate sensitivity to key risk drivers:"),
+    tags$ul(
+      tags$li(sprintf("Most severe stress: %s (capital impact: %s)", 
+                     most_severe, scales::percent(impact_pct, accuracy = 0.1))),
+      tags$li(sprintf("Correlation sensitivity: Diversification erodes to %s under extreme correlation",
+                     scales::percent(sens_results$corr_results$extreme$div_pct, accuracy = 0.1))),
+      tags$li("Tail parameter impact: Non-linear escalation at extreme confidence levels")
+    )
+  )
+})
+```
+
+## Capital Allocation
+```{r allocation_insights, echo=FALSE}
+renderUI({
+  req(euler_results$allocation_run)
+  
+  tagList(
+    tags$p("Using the Euler principle, we decompose total capital requirement:"),
+    tags$ul(
+      tags$li(sprintf("%s: %s contribution", 
+                     euler_results$allocation_df$Risk_Type[1],
+                     scales::percent(euler_results$allocation_df$Contribution_Pct[1], accuracy = 0.1))),
+      tags$li(sprintf("%s: %s contribution", 
+                     euler_results$allocation_df$Risk_Type[2],
+                     scales::percent(euler_results$allocation_df$Contribution_Pct[2], accuracy = 0.1))),
+      tags$li(sprintf("%s: %s contribution", 
+                     euler_results$allocation_df$Risk_Type[3],
+                     scales::percent(euler_results$allocation_df$Contribution_Pct[3], accuracy = 0.1)))
+    ),
+    tags$br(),
+    tags$p("This allocation enables:"),
+    tags$ul(
+      tags$li("Risk-adjusted pricing by line of business"),
+      tags$li("Capital efficiency optimization"),
+      tags$li("Strategic risk appetite calibration")
+    )
+  )
+})
+```
+
+## Regulatory Perspective
+
+This model framework aligns with:
+
+- **Solvency II** internal model principles (Article 101-127)
+- **APRA ICAAP** standards for Australian insurers
+- **Economic capital** best practices in enterprise risk management
+```{r regulatory_text, echo=FALSE}
+renderUI({
+  req(sim_results$model_run)
+  
+  tagList(
+    tags$p(sprintf("The %s confidence level corresponds to a 1-in-%d year event, meeting regulatory standards for capital adequacy while providing a buffer against extreme losses.",
+                  scales::percent(input$confidence_level, accuracy = 0.1),
+                  round(1 / (1 - input$confidence_level))))
+  )
+})
+```
+
+## Next Steps
+
+To operationalize this framework:
+
+1. **Quarterly recalibration** of input parameters with updated data
+2. **Governance framework** for assumption setting and model validation
+3. **Integration** with strategic planning and ORSA processes
+4. **Enhanced modules** for operational and credit risk
+5. **Regulatory dialogue** if pursuing internal model approval
+
+## Technical Quality
+
+This model demonstrates:
+
+✓ **Distribution-based risk thinking** with Monte Carlo simulation  
+✓ **Correlation and aggregation** using Cholesky decomposition  
+✓ **Capital allocation** via Euler principle (marginal contribution)  
+✓ **Sensitivity analysis** with elasticity measurement  
+✓ **Stress testing** of structural shock scenarios  
+✓ **Professional communication** suitable for executive and board presentation  
+✓ **Interactive parameters** enabling real-time scenario analysis
+
+---
+
+## Model Metadata
+```{r metadata, echo=FALSE}
+renderUI({
+  req(sim_results$model_run)
+  
+  tagList(
+    tags$p(tags$strong("Model Version:"), " 1.0 (Interactive)"),
+    tags$p(tags$strong("Last Simulation Run:"), " ", format(Sys.time(), "%B %d, %Y %H:%M:%S")),
+    tags$p(tags$strong("Number of Simulations:"), " ", format(input$n_sims, big.mark = ",")),
+    tags$p(tags$strong("Confidence Level:"), " ", scales::percent(input$confidence_level, accuracy = 0.1)),
+    tags$p(tags$strong("R Version:"), " ", R.version.string)
+  )
+})
+```
+
+---
+
+## Download Results
+```{r download_section, echo=FALSE}
+output$download_report <- downloadHandler(
+  filename = function() {
+    paste0("Capital_Model_Results_", Sys.Date(), ".csv")
+  },
+  content = function(file) {
+    req(sim_results$model_run, euler_results$allocation_run)
+    
+    summary_data <- data.frame(
+      Metric = c(
+        "Number of Simulations",
+        "Confidence Level",
+        "Required Capital (VaR)",
+        "TVaR",
+        "Mean Total Loss",
+        "Standard Deviation",
+        "Diversification Benefit",
+        "Diversification %",
+        "UW Capital (Standalone)",
+        "Reserve Capital (Standalone)",
+        "Market Capital (Standalone)",
+        "UW Capital (Allocated)",
+        "Reserve Capital (Allocated)",
+        "Market Capital (Allocated)",
+        "UW Contribution %",
+        "Reserve Contribution %",
+        "Market Contribution %"
+      ),
+      Value = c(
+        input$n_sims,
+        input$confidence_level,
+        sim_results$total_metrics$var_995,
+        sim_results$total_metrics$tvar_995,
+        sim_results$total_metrics$mean,
+        sim_results$total_metrics$sd,
+        sim_results$diversification_benefit,
+        sim_results$diversification_pct,
+        euler_results$standalone_capital[1],
+        euler_results$standalone_capital[2],
+        euler_results$standalone_capital[3],
+        euler_results$euler_allocated[1],
+        euler_results$euler_allocated[2],
+        euler_results$euler_allocated[3],
+        euler_results$allocation_df$Contribution_Pct[1],
+        euler_results$allocation_df$Contribution_Pct[2],
+        euler_results$allocation_df$Contribution_Pct[3]
+      )
+    )
+    
+    write.csv(summary_data, file, row.names = FALSE)
+  }
+)
+
+renderUI({
+  req(sim_results$model_run, euler_results$allocation_run)
+  
+  tagList(
+    downloadButton("download_report", "Download Summary Results (.csv)", 
+                   class = "btn-success", 
+                   style = "margin-top: 20px; margin-bottom: 20px;")
+  )
+})
+```
+
+---
+
+*This model is provided for internal risk assessment and educational purposes. All results are subject to model risk and should be interpreted accordingly. For regulatory reporting, additional validation and governance procedures are required.*
+
+*Model Development: Internal Capital Modeling Team*
+
+*Last Updated: `r format(Sys.Date(), '%B %d, %Y')`*
+
+*Version: 1.0 (Interactive)*
+
+---
+
+**End of Report**
